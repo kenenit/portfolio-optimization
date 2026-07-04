@@ -1,0 +1,25 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*.ipynb_checkpoints/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Data (raw pulled data can be regenerated, keep repo light)
+data/raw/*.csv
+!data/raw/.gitkeep
+
+# OS / editor junk
+.DS_Store
+.vscode/*
+!.vscode/settings.json
+
+# Model artifacts
+*.h5
+*.pkl
+
+# Logs
+*.log
