@@ -1,113 +1,176 @@
 """
 data_loader.py
 
-Handles fetching historical price data from YFinance for GMF's three
-target assets (TSLA, BND, SPY), and basic cleaning so downstream
-notebooks/scripts always work with a tidy, gap-free DataFrame.
+Handles fetching, validating, and cleaning historical price data
+for the GMF portfolio optimization project.
 """
 
-from __future__ import annotations
-
 import os
-from typing import Iterable
-
-import numpy as np
 import pandas as pd
 import yfinance as yf
 
-DEFAULT_TICKERS = ["TSLA", "BND", "SPY"]
-DEFAULT_START = "2015-01-01"
-DEFAULT_END = "2026-06-30"
 
-
-def fetch_price_data(
-    tickers: Iterable[str] = DEFAULT_TICKERS,
-    start: str = DEFAULT_START,
-    end: str = DEFAULT_END,
-    save_dir: str | None = "data/raw",
-) -> dict[str, pd.DataFrame]:
+def fetch_asset_data(tickers, start_date, end_date, auto_adjust=False):
     """
-    Download OHLCV data for each ticker from YFinance.
+    Fetch historical OHLCV data for one or more tickers via yfinance.
 
     Parameters
     ----------
-    tickers : iterable of str
-        Ticker symbols to download, e.g. ["TSLA", "BND", "SPY"].
-    start, end : str
-        Date range in "YYYY-MM-DD" format.
-    save_dir : str or None
-        If given, each ticker's raw data is saved as a CSV there.
+    tickers : list[str]
+        List of ticker symbols, e.g. ["TSLA", "BND", "SPY"].
+    start_date : str
+        Start date in "YYYY-MM-DD" format.
+    end_date : str
+        End date in "YYYY-MM-DD" format.
+    auto_adjust : bool, default False
+        If False, retains both raw 'Close' and dividend/split-adjusted
+        'Adj Close' as separate columns.
 
     Returns
     -------
     dict[str, pd.DataFrame]
-        Mapping of ticker -> DataFrame with columns
-        [Open, High, Low, Close, Adj Close, Volume], indexed by Date.
+        Mapping of ticker -> cleaned DataFrame with flat column names.
+
+    Raises
+    ------
+    ValueError
+        If tickers is empty, or if no data is returned for a ticker.
     """
+    if not tickers:
+        raise ValueError("`tickers` must be a non-empty list of ticker symbols.")
+
     data = {}
     for ticker in tickers:
-        df = yf.download(ticker, start=start, end=end, auto_adjust=False, progress=False)
+        df = yf.download(ticker, start=start_date, end=end_date, auto_adjust=auto_adjust)
 
         if df.empty:
-            raise ValueError(f"No data returned for ticker '{ticker}'. Check the symbol or date range.")
+            raise ValueError(
+                f"No data returned for ticker '{ticker}'. "
+                f"Check the symbol and date range ({start_date} to {end_date})."
+            )
 
-        # yfinance sometimes returns MultiIndex columns when downloading
-        # a single ticker with certain versions - flatten if necessary.
+        # yfinance may return a MultiIndex (Price, Ticker) even for single tickers
         if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
+            df.columns = df.columns.droplevel(1)
 
-        df.index.name = "Date"
         data[ticker] = df
-
-        if save_dir:
-            os.makedirs(save_dir, exist_ok=True)
-            df.to_csv(os.path.join(save_dir, f"{ticker}.csv"))
 
     return data
 
 
-def combine_adj_close(data: dict[str, pd.DataFrame]) -> pd.DataFrame:
+def validate_data(df, ticker="asset"):
     """
-    Combine the 'Adj Close' series of each ticker into a single wide
-    DataFrame, aligned on Date. This is the main structure used for
-    returns, correlation, and covariance calculations.
+    Run basic data-quality checks on a price DataFrame and report issues.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Price data with at least an 'Adj Close' column.
+    ticker : str
+        Label used in printed messages for context.
+
+    Returns
+    -------
+    dict
+        Summary of missing values per column and any dtype issues found.
     """
-    combined = pd.DataFrame({ticker: df["Adj Close"] for ticker, df in data.items()})
-    combined = combined.sort_index()
-    return combined
+    if df is None or df.empty:
+        raise ValueError(f"Data for '{ticker}' is empty or None.")
+
+    missing = df.isnull().sum()
+    non_numeric_cols = [
+        col for col in df.select_dtypes(exclude="number").columns
+    ]
+
+    summary = {
+        "ticker": ticker,
+        "total_missing": int(missing.sum()),
+        "missing_by_column": missing.to_dict(),
+        "non_numeric_columns": non_numeric_cols,
+    }
+
+    if summary["total_missing"] > 0:
+        print(f"[WARNING] {ticker}: {summary['total_missing']} missing values found.")
+    if non_numeric_cols:
+        print(f"[WARNING] {ticker}: non-numeric columns detected: {non_numeric_cols}")
+
+    return summary
 
 
-def clean_price_data(df: pd.DataFrame) -> pd.DataFrame:
+def clean_data(df, method="ffill"):
     """
-    Clean a wide price DataFrame (columns = tickers, index = Date):
-      - Ensure a continuous business-day index (reindex to business days)
-      - Forward-fill, then back-fill, any resulting gaps
-        (forward-fill is standard for prices: a missing trading day
-         means "market closed / no new info", so carry the last price
-         forward rather than interpolate or drop it)
-      - Ensure float dtype throughout
+    Handle missing values in a price DataFrame.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+    method : str, default "ffill"
+        One of "ffill" (forward-fill), "interpolate", or "drop".
+
+    Returns
+    -------
+    pd.DataFrame
+        Cleaned copy of the input DataFrame.
+
+    Raises
+    ------
+    ValueError
+        If an unsupported method is passed.
     """
-    df = df.copy()
-    full_index = pd.bdate_range(start=df.index.min(), end=df.index.max())
-    df = df.reindex(full_index)
-    df.index.name = "Date"
+    if method not in {"ffill", "interpolate", "drop"}:
+        raise ValueError(f"Unsupported method '{method}'. Use 'ffill', 'interpolate', or 'drop'.")
 
-    n_missing_before = df.isna().sum().sum()
+    cleaned = df.copy()
 
-    df = df.ffill().bfill()
-    df = df.astype(float)
+    if method == "ffill":
+        cleaned = cleaned.ffill()
+    elif method == "interpolate":
+        cleaned = cleaned.interpolate()
+    elif method == "drop":
+        cleaned = cleaned.dropna()
 
-    n_missing_after = df.isna().sum().sum()
-    print(f"[clean_price_data] Missing values before: {n_missing_before}, after: {n_missing_after}")
-
-    return df
-
-
-def compute_daily_returns(price_df: pd.DataFrame) -> pd.DataFrame:
-    """Simple (percentage) daily returns from a wide price DataFrame."""
-    return price_df.pct_change().dropna()
+    return cleaned
 
 
-def compute_log_returns(price_df: pd.DataFrame) -> pd.DataFrame:
-    """Log daily returns - additive over time, often preferred for modeling."""
-    return np.log(price_df / price_df.shift(1)).dropna()
+def save_processed_data(data, output_dir="data/processed"):
+    """
+    Save each ticker's DataFrame to a CSV file.
+
+    Parameters
+    ----------
+    data : dict[str, pd.DataFrame]
+    output_dir : str
+        Directory to save files into; created if it doesn't exist.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    for ticker, df in data.items():
+        path = os.path.join(output_dir, f"{ticker}_processed.csv")
+        df.to_csv(path)
+        print(f"Saved {path}")
+
+
+def load_processed_data(tickers, input_dir="data/processed"):
+    """
+    Load previously saved processed CSVs back into DataFrames.
+
+    Parameters
+    ----------
+    tickers : list[str]
+    input_dir : str
+
+    Returns
+    -------
+    dict[str, pd.DataFrame]
+
+    Raises
+    ------
+    FileNotFoundError
+        If an expected CSV file is missing.
+    """
+    data = {}
+    for ticker in tickers:
+        path = os.path.join(input_dir, f"{ticker}_processed.csv")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Expected processed file not found: {path}")
+        data[ticker] = pd.read_csv(path, index_col="Date", parse_dates=True)
+    return data

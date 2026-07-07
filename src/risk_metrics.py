@@ -1,100 +1,166 @@
 """
 risk_metrics.py
 
-Foundational risk metrics used in Task 1 and referenced again in
-Task 4/5: rolling volatility, historical Value at Risk (VaR), and
-the Sharpe Ratio.
+Functions for computing returns, volatility, stationarity tests,
+and risk metrics (VaR, Sharpe Ratio) on asset price series.
 """
-
-from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from statsmodels.tsa.stattools import adfuller
 
-TRADING_DAYS_PER_YEAR = 252
+
+def calculate_daily_returns(price_series):
+    """
+    Compute daily percentage returns from a price series.
+
+    Parameters
+    ----------
+    price_series : pd.Series
+
+    Returns
+    -------
+    pd.Series
+
+    Raises
+    ------
+    ValueError
+        If the series is empty or has fewer than 2 observations.
+    """
+    if price_series is None or len(price_series) < 2:
+        raise ValueError("price_series must contain at least 2 observations.")
+
+    return price_series.pct_change()
 
 
-def rolling_volatility(returns: pd.Series, window: int = 30) -> pd.Series:
-    """Rolling standard deviation of daily returns (a common volatility proxy)."""
+def rolling_volatility(returns, window=30):
+    """
+    Compute rolling standard deviation of returns.
+
+    Parameters
+    ----------
+    returns : pd.Series
+    window : int, default 30
+
+    Returns
+    -------
+    pd.Series
+    """
+    if window < 1:
+        raise ValueError("window must be a positive integer.")
     return returns.rolling(window=window).std()
 
 
-def historical_var(returns: pd.Series, confidence_level: float = 0.95) -> float:
+def detect_outliers(returns, n_std=3):
     """
-    Historical (non-parametric) Value at Risk.
+    Flag return observations beyond n_std standard deviations from the mean.
 
-    Interpretation: at the given confidence level, the portfolio/asset
-    is not expected to lose more than VaR in a single day, based purely
-    on the empirical distribution of past returns.
+    Parameters
+    ----------
+    returns : pd.Series
+    n_std : float, default 3
 
-    Returned as a POSITIVE number representing a loss magnitude
-    (e.g., 0.032 means a 3.2% one-day loss at that confidence level).
+    Returns
+    -------
+    pd.Series
+        Subset of `returns` flagged as outliers.
     """
-    returns = returns.dropna()
-    var_quantile = 1 - confidence_level
-    var = -np.percentile(returns, var_quantile * 100)
-    return var
+    clean_returns = returns.dropna()
+    mean, std = clean_returns.mean(), clean_returns.std()
+    threshold = n_std * std
+
+    return clean_returns[(clean_returns - mean).abs() > threshold]
 
 
-def sharpe_ratio(returns: pd.Series, risk_free_rate: float = 0.0, periods_per_year: int = TRADING_DAYS_PER_YEAR) -> float:
+def run_adf_test(series, name="series"):
     """
-    Annualized Sharpe Ratio from a series of daily returns.
+    Run the Augmented Dickey-Fuller stationarity test.
 
-    risk_free_rate is annualized (e.g., 0.04 for 4%); it is converted
-    to a daily rate internally before computing excess returns.
+    Parameters
+    ----------
+    series : pd.Series
+    name : str
+        Label for print output.
+
+    Returns
+    -------
+    dict
+        ADF statistic, p-value, critical values, and stationarity verdict.
+
+    Raises
+    ------
+    ValueError
+        If the series has fewer than 10 non-null observations
+        (ADF is unreliable on very short series).
     """
-    returns = returns.dropna()
-    daily_rf = (1 + risk_free_rate) ** (1 / periods_per_year) - 1
-    excess_returns = returns - daily_rf
+    clean_series = series.dropna()
+    if len(clean_series) < 10:
+        raise ValueError(f"'{name}' has too few observations ({len(clean_series)}) for a reliable ADF test.")
 
-    mean_excess = excess_returns.mean()
-    std_excess = excess_returns.std()
+    result = adfuller(clean_series)
+    is_stationary = result[1] <= 0.05
 
-    if std_excess == 0:
-        return np.nan
-
-    return (mean_excess / std_excess) * np.sqrt(periods_per_year)
-
-
-def annualized_return(returns: pd.Series, periods_per_year: int = TRADING_DAYS_PER_YEAR) -> float:
-    """Annualized return from daily simple returns, geometric compounding."""
-    returns = returns.dropna()
-    cumulative = (1 + returns).prod()
-    n_periods = len(returns)
-    if n_periods == 0:
-        return np.nan
-    return cumulative ** (periods_per_year / n_periods) - 1
+    return {
+        "name": name,
+        "adf_statistic": result[0],
+        "p_value": result[1],
+        "critical_values": result[4],
+        "is_stationary": is_stationary,
+    }
 
 
-def annualized_volatility(returns: pd.Series, periods_per_year: int = TRADING_DAYS_PER_YEAR) -> float:
-    """Annualized volatility (std dev) from daily returns."""
-    return returns.dropna().std() * np.sqrt(periods_per_year)
-
-
-def max_drawdown(cumulative_returns: pd.Series) -> float:
+def calculate_var(returns, confidence_level=0.95):
     """
-    Maximum drawdown from a cumulative returns series (e.g., (1+r).cumprod()).
-    Returned as a negative number, e.g. -0.35 means a 35% peak-to-trough decline.
+    Historical Value at Risk (VaR) at a given confidence level.
+
+    Parameters
+    ----------
+    returns : pd.Series
+    confidence_level : float, default 0.95
+
+    Returns
+    -------
+    float
+        VaR as a negative decimal (e.g. -0.05 = -5%).
+
+    Raises
+    ------
+    ValueError
+        If confidence_level is not between 0 and 1.
     """
-    running_max = cumulative_returns.cummax()
-    drawdown = (cumulative_returns - running_max) / running_max
-    return drawdown.min()
+    if not 0 < confidence_level < 1:
+        raise ValueError("confidence_level must be between 0 and 1.")
+
+    clean_returns = returns.dropna()
+    return clean_returns.quantile(1 - confidence_level)
 
 
-def risk_summary_table(returns_dict: dict[str, pd.Series], confidence_level: float = 0.95) -> pd.DataFrame:
+def calculate_sharpe_ratio(returns, risk_free_rate_annual=0.02, trading_days=252):
     """
-    Build a summary table of annualized return, annualized volatility,
-    Sharpe Ratio, and historical VaR for each asset in returns_dict.
+    Annualized Sharpe Ratio.
+
+    Parameters
+    ----------
+    returns : pd.Series
+    risk_free_rate_annual : float, default 0.02
+    trading_days : int, default 252
+
+    Returns
+    -------
+    float
+
+    Raises
+    ------
+    ValueError
+        If returns have effectively zero variance (undefined Sharpe ratio).
     """
-    rows = []
-    for name, r in returns_dict.items():
-        rows.append(
-            {
-                "Asset": name,
-                "Annualized Return": annualized_return(r),
-                "Annualized Volatility": annualized_volatility(r),
-                "Sharpe Ratio": sharpe_ratio(r),
-                f"VaR ({int(confidence_level*100)}%, 1-day)": historical_var(r, confidence_level),
-            }
-        )
-    return pd.DataFrame(rows).set_index("Asset")
+    clean_returns = returns.dropna()
+    std = clean_returns.std()
+
+    if np.isclose(std, 0, atol=1e-10):
+        raise ValueError("Cannot compute Sharpe Ratio: returns have zero (or near-zero) variance.")
+
+    daily_rf = risk_free_rate_annual / trading_days
+    excess_return = clean_returns.mean() - daily_rf
+
+    return (excess_return / std) * np.sqrt(trading_days)
